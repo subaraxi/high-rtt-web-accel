@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         High-RTT API Media Preloader
 // @namespace    https://example.com/high-rtt-web-accel
-// @version      1.0.0
-// @description  Pre-warms TLS origins, extracts media URLs from SPA API JSON before Virtual DOM mount, decodes images off-main-thread while yielding during scroll, and preloads full-resolution assets on detail link hover intent.
+// @version      1.1.0
+// @description  Pre-warms TLS origins, extracts media URLs from SPA API JSON before Virtual DOM mount, decodes images off-main-thread while yielding during scroll, and pre-warms normalized full-size assets with high-priority fetch on detail link hover intent.
 // @match        https://*.example.com/*
 // @run-at       document-start
 // @grant        none
@@ -38,11 +38,14 @@
     // Pause background prefetch launches while the user is actively scrolling.
     scrollPauseMs: 180,
 
-    // Hover-intent settings for pre-warming full-resolution detail assets.
+    // Grid- and feed-aware hover-intent settings for full-size detail pre-warming.
     detailLinkSelector: 'a[href*="/detail/"]',
+    cardContainerSelector: 'article, [role="listitem"], [data-feed-item], [data-grid-item]',
     hoverIntentDelayMs: 120,
+    presetPathRegex: /\/preset\/[^/]+\/full-size\//i,
     thumbnailPresetSegment: '/preset/600x1200_webp/full-size/',
     fullSizeSegment: '/full-size/',
+    maxPrewarmedCacheSize: 300,
 
     debug: false,
   };
@@ -138,8 +141,7 @@
   let pinnedWriteIndex = 0;
 
   const seenUrls = new Set();
-  const highPriorityQueue = [];
-  const normalQueue = [];
+  const prefetchQueue = [];
   let inFlightCount = 0;
 
   let isScrolling = false;
@@ -150,7 +152,7 @@
     pinnedWriteIndex = (pinnedWriteIndex + 1) % CONFIG.pinnedBitmapBufferSize;
   }
 
-  function enqueueMediaUrl(url, highPriority = false) {
+  function enqueueMediaUrl(url) {
     if (!isTargetMediaUrl(url)) return;
 
     try {
@@ -162,17 +164,16 @@
     if (seenUrls.has(url)) return;
     seenUrls.add(url);
 
-    // Cap seenUrls memory growth on long browsing sessions.
+    // Cap seenUrls memory growth during long browsing sessions.
     if (seenUrls.size > CONFIG.maxQueueSize * 8) {
       const oldest = seenUrls.values().next().value;
       if (oldest !== undefined) seenUrls.delete(oldest);
     }
 
-    const queue = highPriority ? highPriorityQueue : normalQueue;
-    if (queue.length >= CONFIG.maxQueueSize) {
-      queue.shift();
+    if (prefetchQueue.length >= CONFIG.maxQueueSize) {
+      prefetchQueue.shift();
     }
-    queue.push(url);
+    prefetchQueue.push(url);
     drainQueue();
   }
 
@@ -208,20 +209,10 @@
   }
 
   function drainQueue() {
-    while (inFlightCount < CONFIG.maxConcurrentPrefetch) {
-      if (highPriorityQueue.length > 0) {
-        startDecode(highPriorityQueue.shift());
-        continue;
-      }
-      // Yield normal background prefetch while the user is actively scrolling.
-      if (isScrolling) {
-        return;
-      }
-      if (normalQueue.length > 0) {
-        startDecode(normalQueue.shift());
-        continue;
-      }
-      return;
+    if (isScrolling) return;
+
+    while (inFlightCount < CONFIG.maxConcurrentPrefetch && prefetchQueue.length > 0) {
+      startDecode(prefetchQueue.shift());
     }
   }
 
@@ -263,7 +254,7 @@
 
     if (typeof node === 'string') {
       if (isTargetMediaUrl(node)) {
-        enqueueMediaUrl(node, false);
+        enqueueMediaUrl(node);
       }
       return;
     }
@@ -293,7 +284,7 @@
         }
         if (isTargetMediaUrl(value)) {
           objectMediaUrls.push(value);
-          enqueueMediaUrl(value, false);
+          enqueueMediaUrl(value);
         }
       } else if (value && typeof value === 'object') {
         extractFromJson(value, visited, depth + 1);
@@ -372,21 +363,77 @@
   };
 
   // ---------------------------------------------------------------------------
-  // 5. Pointer hover-intent (120 ms) pre-warming for full-resolution detail assets
+  // 5. Grid- and feed-aware hover-intent (120 ms) full-size asset pre-warming
   // ---------------------------------------------------------------------------
+  const prewarmedFullRes = new Set();
   let activeHoverAnchor = null;
   let hoverIntentTimer = null;
 
-  function deriveFullResUrl(candidateUrl) {
+  function normalizeToFullSizeUrl(candidateUrl) {
     if (!candidateUrl || typeof candidateUrl !== 'string') return null;
-    if (
+
+    let parsed;
+    try {
+      parsed = new URL(candidateUrl, window.location.origin);
+    } catch {
+      return null;
+    }
+
+    let path = parsed.pathname;
+    if (CONFIG.presetPathRegex.test(path)) {
+      path = path.replace(CONFIG.presetPathRegex, CONFIG.fullSizeSegment);
+    } else if (
       CONFIG.thumbnailPresetSegment &&
       CONFIG.fullSizeSegment &&
-      candidateUrl.includes(CONFIG.thumbnailPresetSegment)
+      path.includes(CONFIG.thumbnailPresetSegment)
     ) {
-      return candidateUrl.replace(CONFIG.thumbnailPresetSegment, CONFIG.fullSizeSegment);
+      path = path.replace(CONFIG.thumbnailPresetSegment, CONFIG.fullSizeSegment);
     }
-    return candidateUrl;
+
+    parsed.pathname = path;
+    return parsed.href;
+  }
+
+  function collectImagesForDetailAnchor(anchor) {
+    const imgs = new Set();
+
+    // Grid tiles typically nest the thumbnail <img> directly inside the detail <a>.
+    for (const img of anchor.querySelectorAll('img')) {
+      imgs.add(img);
+    }
+
+    // Feed cards often place the detail link on a header/title sibling next to the media.
+    if (imgs.size === 0 && CONFIG.cardContainerSelector) {
+      const container = anchor.closest(CONFIG.cardContainerSelector);
+      if (container) {
+        for (const img of container.querySelectorAll('img')) {
+          imgs.add(img);
+        }
+      }
+    }
+
+    return imgs;
+  }
+
+  function prewarmWithHighPriorityFetch(url) {
+    if (!url || !isTargetMediaUrl(url) || prewarmedFullRes.has(url)) return;
+
+    try {
+      ensurePreconnect(new URL(url).origin);
+    } catch {
+      return;
+    }
+
+    prewarmedFullRes.add(url);
+    if (prewarmedFullRes.size > CONFIG.maxPrewarmedCacheSize) {
+      const oldest = prewarmedFullRes.values().next().value;
+      if (oldest !== undefined) prewarmedFullRes.delete(oldest);
+    }
+
+    log('hover-intent high-priority fetch:', url);
+    if (typeof window.fetch === 'function') {
+      window.fetch(url, { priority: 'high' }).catch(() => {});
+    }
   }
 
   function prewarmDetailAnchor(anchor) {
@@ -394,7 +441,7 @@
 
     const explicitFullSrc = anchor.getAttribute('data-full-src');
     if (explicitFullSrc) {
-      candidates.add(explicitFullSrc);
+      candidates.add(normalizeToFullSizeUrl(explicitFullSrc));
     }
 
     try {
@@ -402,25 +449,27 @@
       const mapped = detailAssetMap.get(detailPath);
       if (mapped) {
         for (const url of mapped) {
-          candidates.add(deriveFullResUrl(url));
+          candidates.add(normalizeToFullSizeUrl(url));
         }
       }
     } catch {
       // Ignore malformed hrefs.
     }
 
-    const nestedImgs = anchor.querySelectorAll('img');
-    for (const img of nestedImgs) {
+    for (const img of collectImagesForDetailAnchor(anchor)) {
       const dataFull = img.getAttribute('data-full-src');
-      if (dataFull) candidates.add(dataFull);
+      if (dataFull) {
+        candidates.add(normalizeToFullSizeUrl(dataFull));
+      }
       const src = img.currentSrc || img.src;
-      if (src) candidates.add(deriveFullResUrl(src));
+      if (src) {
+        candidates.add(normalizeToFullSizeUrl(src));
+      }
     }
 
     for (const url of candidates) {
-      if (url && isTargetMediaUrl(url)) {
-        log('hover-intent prewarm:', url);
-        enqueueMediaUrl(url, true);
+      if (url) {
+        prewarmWithHighPriorityFetch(url);
       }
     }
   }

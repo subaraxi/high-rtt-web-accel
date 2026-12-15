@@ -2,8 +2,10 @@
 
 Loads routing and rewrite rules from ``config/rules.local.json`` (falling back
 to ``config/rules.example.json``), rewrites unscaled feed image URLs when not
-browsing a detail view, maintains an in-memory LRU cache, and injects immutable
-browser caching headers so repeat views never hit localhost or the origin CDN.
+browsing a detail view while enforcing prefix/suffix guards to prevent
+double-prefixing pre-resized grid thumbnails, maintains an in-memory LRU cache,
+and injects immutable browser caching headers so repeat views never hit
+localhost or the origin CDN.
 """
 
 from __future__ import annotations
@@ -37,6 +39,9 @@ STRIP_CACHE_HEADERS = frozenset(
         "cache-control",
         "pragma",
         "expires",
+        "age",
+        "etag",
+        "last-modified",
     }
 )
 
@@ -87,6 +92,17 @@ def host_matches(host: str, pattern: str) -> bool:
     return normalized_host == normalized_pattern
 
 
+def _normalize_suffixes(raw_value: Any) -> tuple[str, ...]:
+    """Normalize ``path_ends_with`` into a tuple of lowercase suffixes."""
+    if not raw_value:
+        return ()
+    if isinstance(raw_value, str):
+        return (raw_value.lower(),)
+    if isinstance(raw_value, (list, tuple)):
+        return tuple(str(item).lower() for item in raw_value if str(item))
+    return ()
+
+
 class CdnAccel:
     """mitmproxy addon implementing host-scoped URL rewrites and RAM LRU caching."""
 
@@ -120,7 +136,9 @@ class CdnAccel:
     def _apply_rewrite_rules(self, flow: http.HTTPFlow) -> None:
         host = flow.request.pretty_host
         referer = flow.request.headers.get("referer", "")
-        path = flow.request.path
+        raw_path = flow.request.path
+        path_only, sep, query = raw_path.partition("?")
+        path_lower = path_only.lower()
 
         for rule in self.rewrite_rules:
             rule_host = str(rule.get("host", ""))
@@ -131,18 +149,28 @@ class CdnAccel:
             if skip_sub and skip_sub in referer:
                 continue
 
+            path_starts_with = str(rule.get("path_starts_with", ""))
+            if path_starts_with and not path_only.startswith(path_starts_with):
+                continue
+
+            suffixes = _normalize_suffixes(rule.get("path_ends_with"))
+            if suffixes and not any(path_lower.endswith(suffix) for suffix in suffixes):
+                continue
+
             path_contains = str(rule.get("path_contains", ""))
+            if path_contains and path_contains not in path_only:
+                continue
+
             replace_from = str(rule.get("replace_from", ""))
             replace_to = str(rule.get("replace_to", ""))
 
             if not replace_from or not replace_to:
                 continue
-            if path_contains and path_contains not in path:
-                continue
-            if replace_from not in path or replace_to in path:
+            if replace_from not in path_only or replace_to in path_only:
                 continue
 
-            flow.request.path = path.replace(replace_from, replace_to, 1)
+            rewritten_path = path_only.replace(replace_from, replace_to, 1)
+            flow.request.path = f"{rewritten_path}{sep}{query}" if sep else rewritten_path
             break
 
     def _build_cache_headers(self, response: http.Response) -> dict[str, str]:
@@ -180,7 +208,7 @@ class CdnAccel:
             flow.response = http.Response.make(200, body, dict(headers))
 
     def response(self, flow: http.HTTPFlow) -> None:
-        """Cache 200 GET responses in RAM and inject immutable browser caching."""
+        """Cache HTTP 200 GET responses in RAM and inject immutable caching."""
         if flow.response is None:
             return
         if flow.metadata.get("cdn_accel_cache_hit"):
@@ -199,8 +227,8 @@ class CdnAccel:
         cached_headers = self._build_cache_headers(flow.response)
         self._store_in_cache(flow.request.pretty_url, body, cached_headers)
 
-        # Ensure the live browser response is also marked immutable.
-        for obsolete in ("pragma", "expires"):
+        # Remove conflicting cache validators/directives and mark immutable.
+        for obsolete in ("pragma", "expires", "age", "etag", "last-modified"):
             if obsolete in flow.response.headers:
                 del flow.response.headers[obsolete]
         flow.response.headers["Cache-Control"] = IMMUTABLE_CACHE_CONTROL

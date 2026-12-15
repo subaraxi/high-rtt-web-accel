@@ -10,7 +10,8 @@
     {
       "host": "cdn.example.com",
       "skip_if_referer_contains": "/detail/",
-      "path_contains": "/full-size/",
+      "path_starts_with": "/full-size/",
+      "path_ends_with": ["_full.jpg", "_full.png"],
       "replace_from": "/full-size/",
       "replace_to": "/preset/600x1200_webp/full-size/"
     }

@@ -10,7 +10,7 @@ Environment=PYTHONUNBUFFERED=1
 # Environment=CDN_ACCEL_CONFIG=%h/high-rtt-web-accel/config/rules.local.json
 ExecStart=/usr/bin/env mitmdump -q -p 8080 -s %h/cdn_accel.py
 Restart=on-failure
-RestartSec=3
+RestartSec=2
 
 [Install]
 WantedBy=default.target
