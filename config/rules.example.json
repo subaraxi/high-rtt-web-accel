@@ -1,0 +1,18 @@
+{
+  "proxy_port": 8080,
+  "cache_max_items": 800,
+  "http2_ping_keepalive": 15,
+  "intercept_hosts": [
+    "cdn.example.com",
+    ".media-shard.example.net"
+  ],
+  "rewrite_rules": [
+    {
+      "host": "cdn.example.com",
+      "skip_if_referer_contains": "/detail/",
+      "path_contains": "/full-size/",
+      "replace_from": "/full-size/",
+      "replace_to": "/preset/600x1200_webp/full-size/"
+    }
+  ]
+}

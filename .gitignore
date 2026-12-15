@@ -1,0 +1,17 @@
+# Local runtime configuration (never commit target hosts or rules)
+config/rules.local.json
+
+# TLS certificates, keys, and mitmproxy state
+*.pem
+*.key
+*.p12
+*.crt
+.mitmproxy/
+
+# Generated browser flags containing local cache paths and encoded PAC rules
+brave-flags.conf
+
+# Python artifacts and virtual environments
+__pycache__/
+*.py[cod]
+.venv/

@@ -1,0 +1,16 @@
+[Unit]
+Description=Local HTTP/2 edge proxy and RAM cache for high-RTT media acceleration
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+Environment=PYTHONUNBUFFERED=1
+# Optional: point explicitly to your local configuration file.
+# Environment=CDN_ACCEL_CONFIG=%h/high-rtt-web-accel/config/rules.local.json
+ExecStart=/usr/bin/env mitmdump -q -p 8080 -s %h/cdn_accel.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
