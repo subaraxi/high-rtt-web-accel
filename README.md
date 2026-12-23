@@ -9,6 +9,34 @@ A general-purpose, full-stack media acceleration pipeline for media-heavy Single
 3. **HTTP/2 congestion, unscaled feed payloads, cold TLS handshakes, and thumbnail double-prefixing**: Timelines often request full-size images over a single multiplexed HTTP/2 socket, open cold TLS connections to sharded media subdomains, and risk breaking already-resized `/preset/...` grid thumbnails when naive substring rewrites are applied.
 4. **Browser disk cache I/O and aggressive bitmap eviction**: Default disk caches and conservative GPU memory ceilings cause repeated I/O and decode stalls while scrolling.
 
+## Why pictures break while scrolling, and what fixes it
+
+```mermaid
+flowchart TD
+    S["You scroll the feed"] --> I["The page adds an &lt;img&gt;"]
+    I -->|"PAC rule from brave-flags.conf"| P["proxy/cdn_accel.py on 127.0.0.1:8080"]
+    P -->|"where is this CDN host?"| D{"DNS answer from the router"}
+    D -->|"IPv4 address"| OK["Connect, fetch, keep in RAM"]
+    D -->|"SERVFAIL, or only 64:ff9b:: IPv6 with no IPv6 route"| R["SteadyResolver: use the last good address, else ask the router directly, up to 4 times"]
+    R -->|"address found"| OK
+    R -->|"still nothing"| E["502 Bad Gateway: empty box"]
+    E -->|"img error event"| U["browser/image-retry.user.js: load again after 0.5, 3, 12 s"]
+    U --> P
+    OK --> V["You see the picture"]
+```
+
+`systemd-resolved` repeats a failed answer for about 10 seconds, so asking the system again does not help. The router itself usually answers the next question, so the proxy asks it directly.
+
+Without the two repair steps, one failed DNS answer goes straight to the empty box: `mitmproxy` looks a name up once, and the `; DIRECT` fallback in the PAC rule only applies when the proxy itself is down, not when it answers `502`.
+
+To tell this problem apart from others, ask the proxy for a tunnel to the host of a broken picture (replace the host):
+
+```bash
+curl -sv -o /dev/null -x http://127.0.0.1:8080 https://cdn.example.com/ 2>&1 | grep -E 'HTTP/1.1 (200|502)|CONNECT tunnel'
+```
+
+`502` means the proxy could not reach the CDN.
+
 ## Architecture Overview
 
 ```text
@@ -32,10 +60,12 @@ See [docs/architecture.md](docs/architecture.md) for the full packet-to-pixel te
 | --- | --- |
 | `config/rules.example.json` | Generic template defining proxy port, LRU capacity, HTTP/2 ping keepalive, intercepted hosts, and prefix/suffix-guarded rewrite rules. |
 | `kernel/99-high-rtt-bbr.conf` | Linux `sysctl` profile enabling `fq`, `bbr`, `tcp_slow_start_after_idle = 0`, and 16 MiB TCP socket buffers. |
-| `proxy/cdn_accel.py` | `mitmproxy` addon enforcing Referer, `path_starts_with`, and `path_ends_with` rewrite guards, in-memory `OrderedDict` LRU caching, and immutable `Cache-Control` injection. |
-| `proxy/cdn-accel.service` | `systemd --user` unit template running `mitmdump` with `Restart=on-failure` and `RestartSec=2`. |
+| `proxy/cdn_accel.py` | `mitmproxy` addon enforcing Referer, `path_starts_with`, and `path_ends_with` rewrite guards, in-memory `OrderedDict` LRU caching, immutable `Cache-Control` injection, and DNS retry with a last-good-address fallback. |
+| `proxy/cdn-accel.service` | `systemd --user` unit template running `mitmdump` on `127.0.0.1` only, with `Restart=on-failure` and `RestartSec=2`. |
 | `browser/apply-brave-flags.sh` | Executable script that dynamically base64-encodes a selective PAC script from config, creates `${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/brave-cache`, applies the Flatpak override if detected, and writes `brave-flags.conf`. |
 | `browser/api-media-preloader.user.js` | `@run-at document-start` userscript for API JSON media extraction, `<link rel="preconnect">` injection, scroll-yielding `Image().decode()` with a pinned-bitmap ring buffer, and grid/feed-aware 120 ms hover-intent `fetch(..., { priority: 'high' })` pre-warming. |
+| `browser/image-retry.user.js` | Small standalone userscript that reloads failed CDN pictures, up to 3 times each. |
+| `tests/` | End-to-end tests with a real `mitmdump` and a deliberately broken DNS, plus a local page for the retry script. |
 | `docs/architecture.md` | Full packet-to-pixel pipeline architecture and design notes. |
 
 ## Anonymized Benchmark Summary
@@ -79,7 +109,7 @@ sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control net.ipv4.tcp_slow_
 Install `mitmproxy` (via your distribution package manager or `pipx install mitmproxy`) and start `mitmdump` once to generate your local CA certificate in `~/.mitmproxy/`:
 
 ```bash
-mitmdump --listen-port 8080
+mitmdump --listen-host 127.0.0.1 --listen-port 8080
 # Press Ctrl+C once ~/.mitmproxy/mitmproxy-ca-cert.pem is created.
 ```
 
@@ -118,6 +148,18 @@ Restart Brave so the new flags take effect.
 
 1. Open your userscript manager and add `browser/api-media-preloader.user.js`.
 2. Update `@match` and the `CONFIG` block at the top of the script to match your target SPA origin, API path substrings, and media CDN host patterns.
+
+### 7. Install the image retry userscript
+
+Add `browser/image-retry.user.js` to your userscript manager, then set `@match` to your site and `mediaHostPatterns` to its image hosts. It works with or without the preloader. It covers `<img>` elements, not CSS background images. To keep a personal copy in this folder, name it `*.local.user.js`; those files are ignored by git.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+This needs `mitmdump` on your `PATH` (or `MITMDUMP=/path/to/mitmdump`). For the retry script, run `python3 tests/retry_page.py` and open <http://127.0.0.1:8765/>: three pictures turn green and the fourth stays broken on purpose. With <http://127.0.0.1:8765/?off> all four stay broken.
 
 ## Privacy & Sanitization Notes
 

@@ -6,22 +6,38 @@ browsing a detail view while enforcing prefix/suffix guards to prevent
 double-prefixing pre-resized grid thumbnails, maintains an in-memory LRU cache,
 and injects immutable browser caching headers so repeat views never hit
 localhost or the origin CDN.
+
+It also resolves the intercepted hosts defensively. mitmproxy looks a name up
+once and answers ``502 Bad Gateway`` when that fails, which the browser shows as
+a broken picture. See ``SteadyResolver``.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
+import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
+import socket
 from typing import Any
 
 from mitmproxy import ctx, http
+import mitmproxy_rs
 
 logger = logging.getLogger(__name__)
 
 IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
+# Waits before each direct question to the DNS server after a failed lookup.
+DNS_RETRY_DELAYS = (0.0, 0.3, 1.0, 2.5)
+DNS_QUERY_TIMEOUT = 3.0
+DNS_REMEMBERED_NAMES = 2000
+# systemd-resolved lists the real servers in the first file; /etc/resolv.conf
+# then only names its local stub, 127.0.0.53.
+RESOLV_CONF_FILES = ("/run/systemd/resolve/resolv.conf", "/etc/resolv.conf")
 
 # Headers stripped before storing decoded payloads in the in-memory LRU cache.
 STRIP_CACHE_HEADERS = frozenset(
@@ -103,6 +119,102 @@ def _normalize_suffixes(raw_value: Any) -> tuple[str, ...]:
     return ()
 
 
+def _has_route(family: int, address: tuple[Any, ...]) -> bool:
+    """Tell whether the kernel has a route to ``address``. Sends no packet."""
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as probe:
+            probe.connect(address)
+        return True
+    except OSError:
+        return False
+
+
+def _dns_servers() -> list[str]:
+    """Return the network's own DNS servers. Re-read because Wi-Fi changes them."""
+    for path in RESOLV_CONF_FILES:
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        servers = []
+        for fields in (line.split() for line in lines):
+            if len(fields) < 2 or fields[0] != "nameserver":
+                continue
+            try:
+                ipaddress.ip_address(fields[1])
+            except ValueError:
+                continue  # for example a scoped fe80::1%wlan0, which the client rejects
+            servers.append(fields[1])
+        if servers:
+            return servers
+    return []
+
+
+async def _ask_dns_server(host: str, port: Any) -> list[Any]:
+    """Ask the network's DNS server for IPv4 addresses, past the system cache."""
+    # A new resolver each time, so that it has no remembered failure either.
+    resolver = mitmproxy_rs.dns.DnsResolver(name_servers=_dns_servers(), use_hosts_file=False)
+    found = await asyncio.wait_for(resolver.lookup_ipv4(host), DNS_QUERY_TIMEOUT)
+    return [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, port))
+        for address in found
+    ]
+
+
+class SteadyResolver:
+    """Wrap an event loop's ``getaddrinfo`` for the intercepted hosts only.
+
+    Some routers intermittently answer SERVFAIL, or run DNS64 and return only a
+    synthetic ``64:ff9b::`` IPv6 address on a network without an IPv6 route.
+    systemd-resolved then repeats that failure for about 10 seconds, so asking
+    the system again soon is useless. This wrapper drops addresses that have no
+    route, then uses the last address that worked for that name, or else asks
+    the network's DNS server directly.
+    """
+
+    def __init__(self, original: Any, is_target: Any) -> None:
+        self.original = original
+        self.is_target = is_target
+        self.last_good: OrderedDict[tuple[Any, ...], list[Any]] = OrderedDict()
+
+    async def __call__(self, host: Any, port: Any, **kwargs: Any) -> list[Any]:
+        if not isinstance(host, str) or not self.is_target(host):
+            return await self.original(host, port, **kwargs)
+
+        key = (host.lower(), port, *sorted(kwargs.items()))
+        error: Exception = socket.gaierror(socket.EAI_AGAIN, f"no routable address for {host}")
+        try:
+            found = await self.original(host, port, **kwargs)
+            if usable := self._keep_usable(key, found):
+                return usable
+        except socket.gaierror as exc:
+            error = exc
+
+        if key in self.last_good:
+            logger.info("DNS failed for %s, using its last good address", host)
+            return self.last_good[key]
+
+        for delay in DNS_RETRY_DELAYS:
+            await asyncio.sleep(delay)
+            try:
+                if usable := self._keep_usable(key, await _ask_dns_server(host, port)):
+                    logger.info("DNS failed for %s, the DNS server answered directly", host)
+                    return usable
+            except (OSError, ValueError, TimeoutError) as exc:
+                logger.info("direct DNS question for %s failed: %s", host, exc)
+        raise error
+
+    def _keep_usable(self, key: tuple[Any, ...], found: list[Any]) -> list[Any]:
+        """Return the routable addresses, and remember them if there are any."""
+        usable = [info for info in found if _has_route(info[0], info[4])]
+        if usable:
+            self.last_good[key] = usable
+            self.last_good.move_to_end(key)
+            if len(self.last_good) > DNS_REMEMBERED_NAMES:
+                self.last_good.popitem(last=False)
+        return usable
+
+
 class CdnAccel:
     """mitmproxy addon implementing host-scoped URL rewrites and RAM LRU caching."""
 
@@ -129,6 +241,14 @@ class CdnAccel:
             self.cache_max_items,
             self.http2_ping_keepalive,
         )
+
+    def running(self) -> None:
+        """Install the resolver on mitmproxy's own event loop."""
+        loop = asyncio.get_running_loop()
+        if not isinstance(loop.getaddrinfo, SteadyResolver):
+            loop.getaddrinfo = SteadyResolver(  # type: ignore[method-assign]
+                loop.getaddrinfo, self._is_target_host
+            )
 
     def _is_target_host(self, host: str) -> bool:
         return any(host_matches(host, pattern) for pattern in self.intercept_hosts)
@@ -220,8 +340,11 @@ class CdnAccel:
         if flow.response.status_code != 200:
             return
 
+        # An empty or HTML answer to a media request is an error page. Marking it
+        # immutable would keep that picture broken for a year.
         body = flow.response.content
-        if body is None:
+        content_type = flow.response.headers.get("content-type", "").lower()
+        if not body or content_type.startswith("text/html"):
             return
 
         cached_headers = self._build_cache_headers(flow.response)

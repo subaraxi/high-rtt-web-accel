@@ -1,5 +1,6 @@
 # Local runtime configuration (never commit target hosts or rules)
 config/rules.local.json
+*.local.user.js
 
 # TLS certificates, keys, and mitmproxy state
 *.pem

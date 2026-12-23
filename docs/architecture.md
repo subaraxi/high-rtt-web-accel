@@ -47,16 +47,19 @@ Linux defaults to `cubic` congestion control with `net.ipv4.tcp_slow_start_after
 3. Naive substring rewriting (`"/full-size/" in path`) accidentally **double-prefixes already-resized grid thumbnails** such as `/preset/300x300_webp/full-size/item_thumb.jpg`, breaking URLs with invalid nested `/preset/.../preset/...` paths.
 4. Idle HTTP/2 sockets drop silently behind stateful NATs/load balancers, incurring cold TCP + TLS handshakes (~500–900 ms at 250–300 ms RTT), while short-lived CDN cache headers force revalidation on scroll-back.
 
+5. `mitmproxy` resolves each CDN name once. If the router answers `SERVFAIL`, or runs DNS64 and returns only a synthetic `64:ff9b::` IPv6 address on a network with no IPv6 route, the proxy answers `502` and the browser draws a broken picture.
+
 ### Solution
+- **Steady DNS**: On `running()`, `SteadyResolver` wraps the event loop's `getaddrinfo` for `intercept_hosts` only. It drops addresses the kernel has no route to, then falls back to the last address that worked for that name, or else asks the network's DNS server directly up to 4 times. The direct question matters because `systemd-resolved` repeats a failure for about 10 seconds. No other DNS provider is contacted.
 - **Selective PAC Routing**: `browser/apply-brave-flags.sh` reads `config/rules.local.json` (falling back to `config/rules.example.json`) and dynamically base64-encodes a `FindProxyForURL(url, host)` function into `--proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,...`. Only hosts in `intercept_hosts` (`cdn.example.com`, `.media-shard.example.net`) traverse `PROXY 127.0.0.1:8080; DIRECT`; all other hosts use `DIRECT`.
 - **Strict Prefix/Suffix & Referer Guards**: On `request()`, `proxy/cdn_accel.py` enforces `host`, `skip_if_referer_contains` (`/detail/`), `path_starts_with` (`/full-size/`), and `path_ends_with` (`["_full.jpg", "_full.png"]`) before rewriting `replace_from` (`/full-size/`) to `replace_to` (`/preset/600x1200_webp/full-size/`). Already-resized grid thumbnails starting with `/preset/...` fail `path_starts_with` and pass through untouched, preventing double-prefixing.
 - **HTTP/2 Keepalive**: On `load()`, `proxy/cdn_accel.py` sets `ctx.options.http2_ping_keepalive` from config (`15` seconds by default) to keep upstream HTTP/2 connections warm.
-- **In-Memory LRU Cache + Immutable Headers**: On `response()`, HTTP `200` `GET` responses for intercepted hosts are stored in a bounded `OrderedDict` LRU cache (`cache_max_items`, default `800`) after stripping hop-by-hop, content-encoding, and old cache/validator headers (`connection`, `transfer-encoding`, `content-encoding`, `pragma`, `expires`, `age`, `etag`, `last-modified`). Both cached and live responses receive:
+- **In-Memory LRU Cache + Immutable Headers**: On `response()`, non-empty, non-HTML HTTP `200` `GET` responses for intercepted hosts are stored in a bounded `OrderedDict` LRU cache (`cache_max_items`, default `800`) after stripping hop-by-hop, content-encoding, and old cache/validator headers (`connection`, `transfer-encoding`, `content-encoding`, `pragma`, `expires`, `age`, `etag`, `last-modified`). Both cached and live responses receive:
   ```http
   Cache-Control: public, max-age=31536000, immutable
   ```
   Repeat views are satisfied directly from browser memory in 0–9 ms without hitting localhost or the origin CDN.
-- **User Service Lifecycle**: `proxy/cdn-accel.service` runs `mitmdump -q -p 8080 -s %h/cdn_accel.py` under `systemd --user` with `Restart=on-failure` and `RestartSec=2`.
+- **User Service Lifecycle**: `proxy/cdn-accel.service` runs `mitmdump -q --listen-host 127.0.0.1 -p 8080 -s %h/cdn_accel.py` under `systemd --user` with `Restart=on-failure` and `RestartSec=2`.
 
 ---
 
@@ -70,6 +73,11 @@ Virtualized SPA feeds already receive media URLs in API JSON payloads, yet withh
 - **Sharded Origin TLS Preconnect**: Injects deduplicated `<link rel="preconnect" crossorigin>` hints for configured origins and newly discovered sharded media origins (`.media-shard.example.net`).
 - **Scroll-Yielding `Image().decode()` Queue + Pinned-Bitmap Ring Buffer**: Pre-fetches and decodes images off-main-thread with bounded concurrency, storing decoded `Image` objects in a fixed-size circular ring buffer (`pinnedBitmapBufferSize`, default `120`) to prevent premature bitmap eviction before Virtual DOM mounting. A passive `scroll` listener pauses background launches during active scrolling (`scrollPauseMs`) so visible media gets priority bandwidth.
 - **Grid- and Feed-Aware Hover-Intent Pre-Warming**: A delegated `pointerover` / `pointerout` listener on `a[href*="/detail/"]` waits `120 ms` to filter incidental pointer motion, inspects both nested grid tile `<img>` tags and enclosing feed card containers, normalizes thumbnail preset paths (`/preset/.../full-size/`) back to full-size `/full-size/` URLs, and pre-warms them with `fetch(url, { priority: 'high' })` before the user clicks.
+
+---
+
+### Failed pictures (`browser/image-retry.user.js`)
+A capturing `error` listener on `document` notices any failed `<img>` from a configured CDN host and assigns its address again after 0.5, 3 and 12 s. It gives up after 3 reloads, and does nothing if the page has removed the picture or changed its address.
 
 ---
 
