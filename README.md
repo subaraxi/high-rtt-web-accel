@@ -13,7 +13,7 @@ A general-purpose, full-stack media acceleration pipeline for media-heavy Single
 
 ```mermaid
 flowchart TD
-    S["You scroll the feed"] --> I["The page adds an &lt;img&gt;"]
+    S["You scroll the feed"] --> I["The page adds a picture"]
     I -->|"PAC rule from brave-flags.conf"| P["proxy/cdn_accel.py on 127.0.0.1:8080"]
     P -->|"where is this CDN host?"| D{"DNS answer from the router"}
     D -->|"IPv4 address"| OK["Connect, fetch, keep in RAM"]
