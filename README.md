@@ -15,19 +15,26 @@ A general-purpose, full-stack media acceleration pipeline for media-heavy Single
 flowchart TD
     S["You scroll the feed"] --> I["The page adds a picture"]
     I -->|"PAC rule from brave-flags.conf"| P["proxy/cdn_accel.py on 127.0.0.1:8080"]
-    P -->|"where is this CDN host?"| D{"DNS answer from the router"}
-    D -->|"IPv4 address"| OK["Connect, fetch, keep in RAM"]
-    D -->|"SERVFAIL, or only 64:ff9b:: IPv6 with no IPv6 route"| R["SteadyResolver: use the last good address, else ask the router directly, up to 4 times"]
+    P -->|"known host: address from addresses.json"| OK
+    P -->|"new host: where is it?"| D{"DNS answer from the router"}
+    D -->|"IPv4 address"| OK["Connect to the CDN"]
+    D -->|"SERVFAIL, or only 64:ff9b:: IPv6 with no IPv6 route"| R["SteadyResolver: ask the router directly, up to 4 times"]
     R -->|"address found"| OK
     R -->|"still nothing"| E["502 Bad Gateway: empty box"]
     E -->|"img error event"| U["browser/image-retry.user.js: load again after 0.5, 3, 12 s"]
     U --> P
-    OK --> V["You see the picture"]
+    OK -->|"small picture"| V["You see the picture, and it stays in RAM"]
+    OK -->|"URL matches split_if_url_matches"| B["PartDownloader: 128 KB parts, up to 24 at the same time"]
+    B --> V
 ```
 
 `systemd-resolved` repeats a failed answer for about 10 seconds, so asking the system again does not help. The router itself usually answers the next question, so the proxy asks it directly.
 
-Without the two repair steps, one failed DNS answer goes straight to the empty box: `mitmproxy` looks a name up once, and the `; DIRECT` fallback in the PAC rule only applies when the proxy itself is down, not when it answers `502`.
+Addresses are kept in `~/.local/state/cdn-accel/addresses.json` and refreshed in the background, so scrolling does not wait for DNS.
+
+Some CDNs also slow each connection down after the first few hundred kilobytes, so one large picture can take longer than you wait. Set `split_if_url_matches` in `config/rules.local.json` to a pattern that matches only the large sizes, and the proxy downloads those in parts at the same time, at full quality. If the CDN does not support ranges, the picture loads the normal way.
+
+Without these repair steps, one failed DNS answer goes straight to the empty box: `mitmproxy` looks a name up once, and the `; DIRECT` fallback in the PAC rule only applies when the proxy itself is down, not when it answers `502`.
 
 To tell this problem apart from others, ask the proxy for a tunnel to the host of a broken picture (replace the host):
 

@@ -4,6 +4,7 @@ Run:  python3 -m unittest discover -s tests -v
 Set MITMDUMP to choose the command, ADDON to test another copy of the addon.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import http.server
 import json
@@ -20,6 +21,7 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 ADDON = Path(os.environ.get("ADDON", ROOT / "proxy" / "cdn_accel.py"))
 MITMDUMP = os.environ.get("MITMDUMP", "mitmdump")
+BIG = bytes(range(256)) * 2400  # 600 KiB
 PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 64
 
 
@@ -33,11 +35,33 @@ class Origin(http.server.BaseHTTPRequestHandler):
             body = b""
         elif self.path == "/error.png":
             kind, body = "text/html", b"<h1>try later</h1>"
+        elif self.path.startswith("/big"):
+            return self.slow_big()
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def slow_big(self):
+        """Serve BIG at 200 KiB/s per connection, as a throttling CDN does."""
+        start, end, wanted = 0, len(BIG), self.headers.get("Range")
+        if wanted and "norange" not in self.path:
+            start, end = wanted.removeprefix("bytes=").split("-")
+            start, end = int(start), min(int(end) + 1, len(BIG))
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(BIG)}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(end - start))
+        self.end_headers()
+        try:
+            for at in range(start, end, 20480):
+                time.sleep(0.1)
+                self.wfile.write(BIG[at:min(at + 20480, end)])
+        except OSError:
+            pass
 
     def log_message(self, *args):
         pass
@@ -57,8 +81,13 @@ class ProxyTest(unittest.TestCase):
         cls.origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
         threading.Thread(target=cls.origin.serve_forever, daemon=True).start()
         cls.tmp = tempfile.TemporaryDirectory()
+        cls.memory = Path(cls.tmp.name) / "addresses.json"
+        # As left by an earlier run. Nothing listens on 127.0.0.2.
+        cls.memory.write_text(json.dumps({
+            "remembered.flaky.test": ["127.0.0.1"], "moved.flaky.test": ["127.0.0.2"]}))
         config = Path(cls.tmp.name) / "rules.json"
-        config.write_text(json.dumps({"intercept_hosts": [".flaky.test"], "rewrite_rules": []}))
+        config.write_text(json.dumps({"intercept_hosts": [".flaky.test"], "rewrite_rules": [], "split_if_url_matches": "[?&]big=1",
+            "address_memory": str(cls.memory)}))
         cls.port = free_port()
         cls.proxy = subprocess.Popen(
             [MITMDUMP, "-q", "--listen-host", "127.0.0.1", "-p", str(cls.port),
@@ -107,6 +136,36 @@ class ProxyTest(unittest.TestCase):
     def test_last_good_address_is_used_when_dns_dies(self):
         self.assertEqual(self.get("later", "/c1.png")[0].status, 200)
         self.assertEqual(self.get("later", "/c2.png")[0].status, 200)
+
+    def test_address_from_an_earlier_run_needs_no_dns(self):
+        start = time.time()
+        self.assertEqual(self.get("remembered", "/f.png")[0].status, 200)
+        self.assertLess(time.time() - start, 1)
+
+    def test_remembered_address_that_stopped_working_is_replaced(self):
+        deadline = time.time() + 15
+        while (status := self.get("moved", "/g.png")[0].status) != 200:
+            self.assertLess(time.time(), deadline, f"still {status}")
+            time.sleep(0.5)
+        self.assertEqual(json.loads(self.memory.read_text())["moved.flaky.test"], ["127.0.0.1"])
+
+    def test_simultaneous_pictures_share_one_lookup(self):
+        with ThreadPoolExecutor(8) as pool:
+            done = list(pool.map(lambda i: self.get("busy", f"/h{i}.png")[0].status, range(8)))
+        self.assertEqual(done, [200] * 8)
+
+    def test_large_picture_is_downloaded_in_parts(self):
+        start = time.time()
+        response, body = self.get("good", "/big.png?big=1")
+        self.assertEqual((response.status, body), (200, BIG))
+        self.assertNotIn("Content-Range", response.headers)
+        self.assertLess(time.time() - start, 2.2)  # one connection needs 3 s
+        self.assertEqual(self.get("good", "/big.png?big=1")[1], BIG)
+        self.assertEqual(Origin.hits["/big.png?big=1"], 5)
+
+    def test_server_without_ranges_still_works(self):
+        response, body = self.get("good", "/big-norange.png?big=1")
+        self.assertEqual((response.status, body), (200, BIG))
 
     def test_dead_name_still_fails_quickly(self):
         start = time.time()

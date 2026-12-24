@@ -1,6 +1,7 @@
 {
   "proxy_port": 8080,
   "cache_max_items": 800,
+  "split_if_url_matches": "[?&]width=(?:[6-9]\\d\\d|\\d{4,})",
   "http2_ping_keepalive": 15,
   "intercept_hosts": [
     "cdn.example.com",

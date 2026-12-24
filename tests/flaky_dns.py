@@ -9,6 +9,9 @@ good.flaky.test          works                           not needed
 servfail.flaky.test      always fails                    fails once, then works
 v6only.flaky.test        only an unroutable IPv6         works
 later.flaky.test         works once, then fails          always fails
+remembered.flaky.test    always fails                    always fails
+moved.flaky.test         fails once, then works          always fails
+busy.flaky.test          works once, after 6 seconds     always fails
 dead.flaky.test          always fails                    always fails
 """
 
@@ -28,6 +31,9 @@ SYSTEM = {
     "servfail.flaky.test": lambda n: FAIL,
     "v6only.flaky.test": lambda n: V6,
     "later.flaky.test": lambda n: V4 if n == 1 else FAIL,
+    "moved.flaky.test": lambda n: FAIL if n == 1 else V4,
+    "busy.flaky.test": lambda n: V4 if n == 1 else FAIL,
+    "remembered.flaky.test": lambda n: FAIL,
     "dead.flaky.test": lambda n: FAIL,
 }
 DIRECT = {
@@ -61,6 +67,8 @@ def running():
             return await original(host, port, **kwargs)
         calls[host] += 1
         answer = rule(calls[host])
+        if host.startswith("busy") and answer is not FAIL:
+            await asyncio.sleep(6)
         if answer is FAIL:
             raise socket.gaierror(-2, "Name or service not known")
         family, kind, proto, name, address = answer
