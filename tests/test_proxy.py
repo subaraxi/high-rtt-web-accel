@@ -73,6 +73,46 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
+class UnevenOrigin(Origin):
+    """Like a CDN behind parallel routes: only every fourth connection is fast."""
+
+    protocol_version = "HTTP/1.1"
+    connections = 0
+    lock = threading.Lock()
+
+    def setup(self):
+        super().setup()
+        with self.lock:
+            UnevenOrigin.connections += 1
+            self.slow = UnevenOrigin.connections % 4 != 0
+
+    def do_GET(self):
+        start, end = self.headers.get("Range", f"bytes=0-{len(BIG) - 1}").removeprefix("bytes=").split("-")
+        start, end = int(start), min(int(end) + 1, len(BIG))
+        with self.lock:
+            hits = self.hits[self.path] = self.hits.get(self.path, 0) + 1
+        if self.path.startswith("/busy") and hits == 1:
+            self.send_response(429)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(206 if "Range" in self.headers else 200)
+        if start == 0:  # Some servers of a CDN send an ETag and others do not.
+            self.send_header("ETag", "abc")
+        if "Range" in self.headers:
+            self.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(BIG)}")
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(end - start))
+        self.end_headers()
+        try:
+            for at in range(start, end, 16384):
+                if self.slow:
+                    time.sleep(0.5)  # 32 KiB/s
+                self.wfile.write(BIG[at:min(at + 16384, end)])
+        except OSError:
+            pass
+
+
 @unittest.skipUnless(shutil.which(MITMDUMP), "mitmdump is not installed")
 class ProxyTest(unittest.TestCase):
     @classmethod
@@ -87,6 +127,7 @@ class ProxyTest(unittest.TestCase):
             "remembered.flaky.test": ["127.0.0.1"], "moved.flaky.test": ["127.0.0.2"]}))
         config = Path(cls.tmp.name) / "rules.json"
         config.write_text(json.dumps({"intercept_hosts": [".flaky.test"], "rewrite_rules": [], "split_if_url_matches": "[?&]big=1",
+            "share_connections": ["shared.flaky.test"],
             "address_memory": str(cls.memory)}))
         cls.port = free_port()
         cls.proxy = subprocess.Popen(
@@ -166,6 +207,30 @@ class ProxyTest(unittest.TestCase):
     def test_server_without_ranges_still_works(self):
         response, body = self.get("good", "/big-norange.png?big=1")
         self.assertEqual((response.status, body), (200, BIG))
+
+    def test_good_connections_are_used_again(self):
+        uneven = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UnevenOrigin)
+        self.addCleanup(uneven.server_close)
+        self.addCleanup(uneven.shutdown)
+        threading.Thread(target=uneven.serve_forever, daemon=True).start()
+
+        def load(n):
+            proxy = http.client.HTTPConnection("127.0.0.1", self.port, timeout=40)
+            start = time.time()
+            proxy.request("GET", f"http://shared.flaky.test:{uneven.server_port}/{n}?big=1")
+            body = proxy.getresponse().read()
+            proxy.close()
+            self.assertEqual(body, BIG)
+            return time.time() - start
+
+        load(0)  # Finds the good connections.
+        opened = UnevenOrigin.connections
+        with ThreadPoolExecutor(6) as pool:
+            times = list(pool.map(load, range(1, 13)))
+        self.assertLess(max(times), 2, times)
+        self.assertLess(UnevenOrigin.connections - opened, 15)
+        self.assertEqual(Origin.hits["/5?big=1"], 5)  # The parts were used, not thrown away.
+        self.assertLess(load("busy"), 2)
 
     def test_dead_name_still_fails_quickly(self):
         start = time.time()

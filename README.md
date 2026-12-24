@@ -24,15 +24,23 @@ flowchart TD
     E -->|"img error event"| U["browser/image-retry.user.js: load again after 0.5, 3, 12 s"]
     U --> P
     OK -->|"small picture"| V["You see the picture, and it stays in RAM"]
-    OK -->|"URL matches split_if_url_matches"| B["PartDownloader: 128 KB parts, up to 24 at the same time"]
-    B --> V
+    OK -->|"URL matches split_if_url_matches"| B["PartDownloader: 128 KB parts"]
+    B --> G{"GoodConnections: is a fast connection free?"}
+    G -->|"yes: 0.1 s for a part"| V
+    G -->|"no: open new ones, keep only the fast"| N["New connection: the port number picks a route, some routes lose packets"]
+    N -->|"slower than 1 s: race it against another one"| G
 ```
 
 `systemd-resolved` repeats a failed answer for about 10 seconds, so asking the system again does not help. The router itself usually answers the next question, so the proxy asks it directly.
 
 Addresses are kept in `~/.local/state/cdn-accel/addresses.json` and refreshed in the background, so scrolling does not wait for DNS.
 
-Some CDNs also slow each connection down after the first few hundred kilobytes, so one large picture can take longer than you wait. Set `split_if_url_matches` in `config/rules.local.json` to a pattern that matches only the large sizes, and the proxy downloads those in parts at the same time, at full quality. If the CDN does not support ranges, the picture loads the normal way.
+The way to a CDN can have many parallel routes, and some lose packets. The port numbers of a connection pick its route, so a connection is fast, or slow, for its whole life. Measured to one CDN on 24 Dec 2026: about 3 of 10 connections loaded 128 KB in 0.1 s (0.6 s when new), the others needed about 4 s. So the proxy keeps the fast connections and uses them again.
+
+Two settings in `config/rules.local.json` switch this on:
+
+- `split_if_url_matches`: a pattern for the addresses to load this way. If the CDN does not support ranges, the picture loads the normal way.
+- `share_connections`: host patterns of one CDN whose servers all answer for each other. They then share their fast connections. The server's certificate must cover the host.
 
 Without these repair steps, one failed DNS answer goes straight to the empty box: `mitmproxy` looks a name up once, and the `; DIRECT` fallback in the PAC rule only applies when the proxy itself is down, not when it answers `502`.
 

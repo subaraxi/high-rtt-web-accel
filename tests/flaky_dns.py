@@ -6,6 +6,7 @@ about 10 seconds while the router itself already answers again.
 
 name                     system lookup                   direct question
 good.flaky.test          works                           not needed
+shared.flaky.test        works                           not needed
 servfail.flaky.test      always fails                    fails once, then works
 v6only.flaky.test        only an unroutable IPv6         works
 later.flaky.test         works once, then fails          always fails
@@ -28,6 +29,7 @@ FAIL = None
 
 SYSTEM = {
     "good.flaky.test": lambda n: V4,
+    "shared.flaky.test": lambda n: V4,
     "servfail.flaky.test": lambda n: FAIL,
     "v6only.flaky.test": lambda n: V6,
     "later.flaky.test": lambda n: V4 if n == 1 else FAIL,
